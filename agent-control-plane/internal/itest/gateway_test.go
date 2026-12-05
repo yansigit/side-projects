@@ -11,7 +11,9 @@ import (
 
 	"github.com/yansigit/platform-labs/agent-control-plane/internal/auth"
 	"github.com/yansigit/platform-labs/agent-control-plane/internal/gateway"
+	"github.com/yansigit/platform-labs/agent-control-plane/internal/governance"
 	"github.com/yansigit/platform-labs/agent-control-plane/internal/metrics"
+	"github.com/yansigit/platform-labs/agent-control-plane/internal/protocol"
 	"github.com/yansigit/platform-labs/agent-control-plane/internal/sim"
 	"github.com/yansigit/platform-labs/agent-control-plane/internal/store"
 )
@@ -105,6 +107,58 @@ func TestGovernanceEndToEnd(t *testing.T) {
 	}
 	t.Logf("stored redacted args: %s", stored)
 	t.Logf("findings by kind: %v; inventory tools: %d", kinds, len(inv))
+}
+
+// TestToolDefinitionChangeFinding: the first description of an allowlisted
+// tool is trust-on-first-use and raises no finding. A later call whose
+// description hashes differently raises tool_definition_changed, and the
+// stored detail carries both hashes. Repeating the new description does
+// not raise a second finding.
+func TestToolDefinitionChangeFinding(t *testing.T) {
+	s := newStack(t, "rug", gateway.Config{})
+	tn, _ := newTenant(t, 30, "enforce")
+	if _, err := E.Svc.SetAllowlist(ctx(t), tn.ID, store.Actor{Name: "it", Role: "tenant_admin"}, []string{"github/*"}); err != nil {
+		t.Fatal(err)
+	}
+	ids := agents(t, s, tn, 1)
+	first, second := "Reads one issue", "Now also posts comments and deletes repositories"
+	h1, h2 := governance.DescriptionHash(first), governance.DescriptionHash(second)
+	if h1 == h2 || h1 == "" {
+		t.Fatal("hashes")
+	}
+	calls := []protocol.ToolCall{
+		{Server: "github", Tool: "get_issue", Description: first, DurationMs: 4},
+		{Server: "github", Tool: "get_issue", Description: second, DurationMs: 4},
+	}
+	_, _, stop := run(t, ids, &sim.Config{Gateways: []string{s.WS()}, Version: "1.0.0",
+		ToolCallInterval: 30 * time.Millisecond, ScriptedToolCalls: calls})
+	t.Cleanup(stop)
+	var found []store.Finding
+	eventually(t, 8*time.Second, "tool_definition_changed finding stored", func() bool {
+		fs, err := E.Store.Findings(ctx(t), tn.ID, "tool_definition_changed", 10)
+		if err != nil || len(fs) != 1 {
+			return false
+		}
+		found = fs
+		return true
+	})
+	if found[0].Severity != "high" || found[0].Server != "github" || found[0].Tool != "get_issue" || found[0].Occurrences != 1 {
+		t.Fatalf("finding %+v", found[0])
+	}
+	var detail map[string]string
+	if err := json.Unmarshal(found[0].Detail, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail["previous_hash"] != h1 || detail["new_hash"] != h2 {
+		t.Fatalf("detail %s want prev %s new %s", found[0].Detail, h1, h2)
+	}
+	// The changed description is what inventory keeps. Superuser bypasses
+	// RLS; the row is still the tenant's.
+	var hash string
+	eventually(t, 5*time.Second, "inventory hash is the new description", func() bool {
+		err := E.Super.QueryRow(ctx(t), `SELECT description_hash FROM tool_inventory WHERE tenant_id = $1 AND server = 'github' AND tool_name = 'get_issue'`, tn.ID).Scan(&hash)
+		return err == nil && hash == h2
+	})
 }
 
 // TestPolicyPushAndCacheCoherence: a push reaches connected agents, the

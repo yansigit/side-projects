@@ -36,6 +36,26 @@ from dataplatform.warehouse.duck import connect, init_raw
 KEYS = {"customers": "customer_id", "orders": "order_id", "payments": "payment_id"}
 
 
+def curate_select(table: str) -> str:
+    """Rebuild one business-date slice from the full change log.
+
+    Latest change per key wins (`_lsn`, then `_kafka_offset`). A delete as
+    the latest change drops the key. The two bound parameters are the UTC
+    interval [start, end). Re-running the statement is idempotent: it reads
+    the whole log and the caller overwrites that day's object.
+    """
+    key = KEYS[table]
+    return f"""
+            WITH ranked AS (
+                SELECT *, row_number() OVER (PARTITION BY {key}
+                         ORDER BY _lsn DESC NULLS LAST, _kafka_offset DESC) AS _rn
+                FROM raw.{table})
+            SELECT * EXCLUDE (_rn, date) FROM ranked
+            WHERE _rn = 1 AND _op <> 'd'
+              AND created_at >= ?::timestamptz AND created_at < ?::timestamptz
+            ORDER BY {key}"""
+
+
 def curate(day: date, tables: list[str] | None = None) -> dict:
     s = settings()
     con = connect(":memory:")
@@ -45,16 +65,7 @@ def curate(day: date, tables: list[str] | None = None) -> dict:
     s3 = Minio(s.s3_host, access_key=s.s3_access_key, secret_key=s.s3_secret_key, secure=s.s3_secure)
     out = {"interval_start": lo.isoformat(), "interval_end": hi.isoformat(), "tables": {}}
     for table in tables or s.tables:
-        key = KEYS[table]
-        cur_sql = f"""
-            WITH ranked AS (
-                SELECT *, row_number() OVER (PARTITION BY {key}
-                         ORDER BY _lsn DESC NULLS LAST, _kafka_offset DESC) AS _rn
-                FROM raw.{table})
-            SELECT * EXCLUDE (_rn, date) FROM ranked
-            WHERE _rn = 1 AND _op <> 'd'
-              AND created_at >= ?::timestamptz AND created_at < ?::timestamptz
-            ORDER BY {key}"""
+        cur_sql = curate_select(table)
         con.execute(f"CREATE OR REPLACE TEMP TABLE cur AS {cur_sql}", [lo, hi])
         rows = con.execute("SELECT count(*) FROM cur").fetchone()[0]
         # Content checksum independent of file encoding: order-insensitive hash of rows.

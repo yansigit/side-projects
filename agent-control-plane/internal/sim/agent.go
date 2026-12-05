@@ -43,20 +43,26 @@ type Config struct {
 	InjectionFraction float64       // tool results carrying an injection marker
 	BackoffBase       time.Duration // default 250ms
 	BackoffMax        time.Duration // default 30s
+	// ScriptedToolCalls, when non-empty, replaces the random catalog.
+	// Calls are sent in order, one per tick; further ticks repeat the last
+	// call. Used to pin governance cases (rug-pull) that the random catalog
+	// cannot express. Load tests leave this nil.
+	ScriptedToolCalls []protocol.ToolCall
 }
 
 // Agent is one simulated endpoint.
 type Agent struct {
-	ID      Identity
-	cfg     *Config
-	st      *Stats
-	gw      int
-	frozen  atomic.Bool
-	freezes atomic.Int64
-	thaw    chan struct{}
-	mu      sync.Mutex
-	pv      int // applied policy version
-	seq     int64
+	ID        Identity
+	cfg       *Config
+	st        *Stats
+	gw        int
+	frozen    atomic.Bool
+	freezes   atomic.Int64
+	thaw      chan struct{}
+	mu        sync.Mutex
+	pv        int // applied policy version
+	seq       int64
+	scriptIdx int
 }
 
 func NewAgent(id Identity, cfg *Config, st *Stats, startGateway int) *Agent {
@@ -365,6 +371,25 @@ const (
 )
 
 func (a *Agent) toolCall() protocol.ToolCall {
+	if n := len(a.cfg.ScriptedToolCalls); n > 0 {
+		i := a.scriptIdx
+		if i >= n {
+			i = n - 1
+		} else {
+			a.scriptIdx++
+		}
+		tc := a.cfg.ScriptedToolCalls[i]
+		if tc.ID == "" {
+			tc.ID = uuid.NewString()
+		}
+		if len(tc.Arguments) == 0 {
+			tc.Arguments = json.RawMessage(`{}`)
+		}
+		if len(tc.Result) == 0 {
+			tc.Result = json.RawMessage(`{"ok":true}`)
+		}
+		return tc
+	}
 	id := uuid.NewString()
 	tool := AllowedTools[rand.IntN(len(AllowedTools))]
 	shadow := rand.Float64() < a.cfg.ShadowFraction

@@ -31,6 +31,14 @@ public final class WindowAggregation {
         }
         @Override public Acc getResult(Acc a) { return a; }
         @Override public Acc merge(Acc a, Acc b) {
+            // An empty left accumulator has no method/status. Tumbling windows
+            // usually only call add(), but AggregateFunction.merge is part of
+            // the contract (recovery and combining). Leaving method null here
+            // emits a pane that cannot be joined back to its key.
+            if (a.count == 0 && b.count > 0) {
+                a.method = b.method;
+                a.status = b.status;
+            }
             a.count += b.count;
             a.amountCents += b.amountCents;
             a.lastIngestMs = Math.max(a.lastIngestMs, b.lastIngestMs);

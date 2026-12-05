@@ -18,6 +18,12 @@ on:
       - "!agent-control-plane/reports/**"
       - "!agent-control-plane/**/*.md"
       - ".github/workflows/agent-control-plane.yml"
+  # Pull requests run the test job only. The build job pushes an image and
+  # commits the tag onto main, so it must not run for a PR.
+  pull_request:
+    paths:
+      - "agent-control-plane/**"
+      - ".github/workflows/agent-control-plane.yml"
   workflow_dispatch:
 
 permissions:
@@ -75,6 +81,7 @@ jobs:
 
   build:
     needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
